@@ -1,0 +1,39 @@
+# AWS & SSH Keys
+*.pem
+*.key
+*.pub
+
+# Environment & Secrets
+.env
+.env.*
+secrets/
+credentials/
+
+# OS Generated Files
+.DS_Store
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Docker
+docker-compose.override.yml
+
+# Trivy
+trivy-results/
+*.sarif
+
+# Misc
+*.log
+*.tmp
+*.bak
+node_modules/
+
+# Claude
+.Claude

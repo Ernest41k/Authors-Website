@@ -1,0 +1,226 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  DOCKER_IMAGE_NAME: veer-author-website
+
+jobs:
+  # ==========================================================================
+  # CI Job: Build Docker Image & Run Trivy Security Scans
+  # ==========================================================================
+  ci:
+    name: Build & Security Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # Build Docker image
+      - name: Build Docker image
+        run: docker build -t ${{ env.DOCKER_IMAGE_NAME }}:${{ github.sha }} .
+
+      # Trivy - Scan Docker image for HIGH & CRITICAL vulnerabilities
+      # Fails the pipeline if actionable vulnerabilities are found
+      - name: Trivy image vulnerability scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: '${{ env.DOCKER_IMAGE_NAME }}:${{ github.sha }}'
+          format: 'table'
+          output: 'trivy-image-results.txt'
+          exit-code: '1'
+          severity: 'HIGH,CRITICAL'
+          ignore-unfixed: true
+
+      # Trivy - Generate SARIF report (always runs for artifact upload)
+      - name: Trivy image scan (SARIF report)
+        uses: aquasecurity/trivy-action@0.28.0
+        if: always()
+        with:
+          image-ref: '${{ env.DOCKER_IMAGE_NAME }}:${{ github.sha }}'
+          format: 'sarif'
+          output: 'trivy-image-results.sarif'
+          exit-code: '0'
+          severity: 'HIGH,CRITICAL'
+          ignore-unfixed: true
+
+      # Trivy - Scan Dockerfile & docker-compose.yml for misconfigurations
+      # Informational only - does not fail the pipeline
+      - name: Trivy config misconfiguration scan
+        uses: aquasecurity/trivy-action@0.28.0
+        if: always()
+        with:
+          scan-type: 'config'
+          scan-ref: '.'
+          format: 'table'
+          output: 'trivy-config-results.txt'
+          exit-code: '0'
+          severity: 'HIGH,CRITICAL'
+
+      # Trivy - Config scan SARIF report
+      - name: Trivy config scan (SARIF report)
+        uses: aquasecurity/trivy-action@0.28.0
+        if: always()
+        with:
+          scan-type: 'config'
+          scan-ref: '.'
+          format: 'sarif'
+          output: 'trivy-config-results.sarif'
+          exit-code: '0'
+          severity: 'HIGH,CRITICAL'
+
+      # Display scan results in workflow log
+      - name: Display image scan results
+        if: always()
+        run: |
+          echo "===== Trivy Image Vulnerability Scan Results ====="
+          if [ -f trivy-image-results.txt ]; then
+            cat trivy-image-results.txt
+          else
+            echo "No image scan results file found."
+          fi
+
+      - name: Display config scan results
+        if: always()
+        run: |
+          echo "===== Trivy Config/IaC Scan Results ====="
+          if [ -f trivy-config-results.txt ]; then
+            cat trivy-config-results.txt
+          else
+            echo "No config scan results file found."
+          fi
+
+      # Upload all scan results as artifacts
+      - name: Upload Trivy scan results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trivy-scan-results
+          path: |
+            trivy-image-results.txt
+            trivy-image-results.sarif
+            trivy-config-results.txt
+            trivy-config-results.sarif
+          retention-days: 30
+
+      # Smoke test - verify container serves HTTP 200
+      - name: Test Docker image
+        run: |
+          docker run -d --name test-container -p 8080:80 ${{ env.DOCKER_IMAGE_NAME }}:${{ github.sha }}
+          sleep 5
+          curl -f http://localhost:8080 || (docker logs test-container && exit 1)
+          docker stop test-container
+          docker rm test-container
+
+  # ==========================================================================
+  # Publish Job: Push Docker Image to Docker Hub
+  # Only runs on push to main after CI passes
+  # ==========================================================================
+  publish:
+    name: Publish to Docker Hub
+    runs-on: ubuntu-latest
+    needs: ci
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # Log in to Docker Hub
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # Set up Docker Buildx for efficient builds
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Build and push image with multiple tags
+      - name: Build and push to Docker Hub
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.DOCKER_IMAGE_NAME }}:latest
+            ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.DOCKER_IMAGE_NAME }}:${{ github.sha }}
+
+  # ==========================================================================
+  # CD Job: Deploy to AWS EC2 via SSH
+  # Only runs on push to main after CI and Publish pass
+  # ==========================================================================
+  deploy:
+    name: Deploy to EC2
+    runs-on: ubuntu-latest
+    needs: [ci, publish]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    steps:
+      # Configure SSH key for EC2 access
+      - name: Configure SSH key
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H ${{ secrets.EC2_HOST }} >> ~/.ssh/known_hosts 2>/dev/null || true
+
+      # SSH into EC2 and pull the image from Docker Hub, then run it
+      - name: Deploy on EC2
+        run: |
+          ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=no \
+            ${{ secrets.EC2_USERNAME }}@${{ secrets.EC2_HOST }} << 'DEPLOY_SCRIPT'
+              echo "Logging in to Docker Hub..."
+              sudo docker login -u ${{ secrets.DOCKERHUB_USERNAME }} -p ${{ secrets.DOCKERHUB_TOKEN }}
+
+              echo "Pulling latest image from Docker Hub..."
+              sudo docker pull ${{ secrets.DOCKERHUB_USERNAME }}/veer-author-website:latest
+
+              echo "Stopping existing container..."
+              sudo docker stop veer-author-website 2>/dev/null || true
+              sudo docker rm veer-author-website 2>/dev/null || true
+
+              echo "Starting new container from Docker Hub image..."
+              sudo docker run -d \
+                --name veer-author-website \
+                --restart unless-stopped \
+                -p 80:80 \
+                --health-cmd="curl -f http://localhost/ || exit 1" \
+                --health-interval=30s \
+                --health-timeout=10s \
+                --health-retries=3 \
+                --health-start-period=10s \
+                ${{ secrets.DOCKERHUB_USERNAME }}/veer-author-website:latest
+
+              echo "Waiting for container to be healthy..."
+              sleep 10
+              sudo docker ps
+              echo "Deployment complete!"
+
+              echo "Cleaning up old images..."
+              sudo docker image prune -f
+          DEPLOY_SCRIPT
+
+      # Verify deployment with health check
+      - name: Verify deployment
+        run: |
+          echo "Waiting for service to stabilize..."
+          sleep 15
+          HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://${{ secrets.EC2_HOST }}/ || echo "000")
+          if [ "$HTTP_STATUS" = "200" ]; then
+            echo "Deployment verified! HTTP status: $HTTP_STATUS"
+          else
+            echo "WARNING: Health check returned HTTP status: $HTTP_STATUS"
+            exit 1
+          fi
+
+      # Clean up SSH key from runner
+      - name: Cleanup SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
